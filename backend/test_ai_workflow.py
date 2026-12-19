@@ -142,6 +142,90 @@ class AIWorkflowTests(unittest.TestCase):
         self.assertIsNone(report["total_estimated_monthly_savings"])
         self.assertTrue(report["errors"])
 
+    def test_duplicate_or_inconsistent_bills_cannot_inflate_savings(self):
+        resources, metrics, bills = self.inputs
+        for bad in (bills + [bills[-1]], [*bills[:-1], {**bills[-1], "cost_usd": "9000"}]):
+            with self.assertRaises(ValueError):
+                run_cloud_analysis(resources, metrics, bad, 3000)
+
+    def test_missing_or_stale_evidence(self):
+        resources, metrics, bills = self.inputs
+        stale = [m for m in metrics if m["day"] < bills[-1]["day"]]
+        for samples, charges in ((stale, bills), (metrics, bills[1:])):
+            optimizer = Mock()
+            report = run_cloud_analysis(resources, samples, charges, 3000, optimization_agent=optimizer)
+            optimizer.assert_not_called()
+            self.assertEqual(report["status"], "incomplete")
+            self.assertIsNone(report["total_estimated_monthly_savings"])
+            self.assertEqual(report["recommendations"], [])
+
+    def test_omitted_metric_column_is_unknown_and_not_zero(self):
+        resources, metrics, bills = self.inputs
+        partial = [dict(m) for m in metrics]
+        for row in partial:
+            if row["resource_id"] == resources[0]["resource_id"]:
+                row.pop("network_mb")
+        report = run_cloud_analysis(resources, partial, bills, 3000)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["monitoring_results"]["insufficient_data"], [resources[0]["resource_id"]])
+
+    def test_non_reconciling_adapter_results_are_isolated(self):
+        def bad_billing(state):
+            result = billing_adapter(state)
+            result["billing_results"]["summary"]["service_costs"] = {}
+            return result
+
+        def bad_forecast(state):
+            result = forecasting_adapter(state)
+            result["forecasting_results"]["predictions"][0]["cost_usd"] += 10
+            return result
+
+        report = self.analyze(billing_agent=bad_billing, forecasting_agent=bad_forecast)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNone(report["billing_results"])
+        self.assertIsNone(report["forecasting_results"])
+        self.assertEqual(len(report["monitoring_results"]["findings"]), 13)
+
+    def test_no_misleading_month_comparison_with_short_history(self):
+        resources, metrics, bills = self.inputs
+        report = run_cloud_analysis(resources, metrics, bills[-40 * len(resources):], 3000)
+        self.assertIsNone(report["billing_results"]["summary"]["change_pct"])
+        self.assertNotIn("versus the previous 30 days", report["explanations"]["cost_change"])
+
+    def test_bad_numbers_have_consistent_input_errors(self):
+        for budget in ("NaN", None, "1e500", "bad"):
+            with self.subTest(budget=budget), self.assertRaises(ValueError):
+                run_cloud_analysis(*self.inputs, budget)
+
+    def test_fabricated_savings_are_rejected_even_when_annual_matches(self):
+        def inflated(state):
+            result = optimization_adapter(state)
+            result["optimization_results"][0].update(
+                estimated_monthly_savings=999, estimated_annual_savings=11988)
+            return result
+
+        report = self.analyze(optimization_agent=inflated)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNone(report["total_estimated_monthly_savings"])
+
+    def test_invalid_forecast_cannot_break_json_response(self):
+        def bad_forecast(state):
+            result = forecasting_adapter(state)
+            result["forecasting_results"]["next_30_days_usd"] = float("nan")
+            return result
+
+        report = self.analyze(forecasting_agent=bad_forecast)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIsNone(report["forecasting_results"])
+        self.assertTrue(report["billing_results"])
+        json.dumps(report, allow_nan=False)
+
+    def test_provider_transport_failure_preserves_financial_results(self):
+        with patch.dict(os.environ, ENABLED), patch("httpx.post", side_effect=OSError("offline")):
+            report = self.analyze()
+        self.assertEqual(report["explanation_source"], "deterministic_fallback")
+        self.assert_values_preserved(report)
+
     def test_administrator_gate_and_criticality(self):
         def unsafe(state):
             result = optimization_adapter(state)

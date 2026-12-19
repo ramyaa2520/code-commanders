@@ -5,6 +5,7 @@ from ..billing.cost_analysis import calculate_service_costs
 from ..llm.client import explain
 from ..llm.fallback import options
 from ..optimization.prioritization import prioritize
+from ..optimization.savings_calculator import estimate
 from ..workflows.state import AnalysisState
 
 
@@ -49,15 +50,16 @@ def _rank(state):
             key = rid
         if key not in expected:
             raise ValueError("No matching finding")
+        monthly = Decimal(str(rec["estimated_monthly_savings"]))
+        annual = Decimal(str(rec["estimated_annual_savings"]))
+        base = state["billing_results"]["base"].get(rid, Decimal(0))
+        if (not monthly.is_finite() or monthly < 0 or annual != 12 * monthly
+                or monthly != estimate(rec["issue"], base)):
+            raise ValueError("Invalid savings")
         if key in unique:
             continue
         if rec["recommendation_id"] in seen_ids:
             raise ValueError("Conflicting recommendation IDs")
-        monthly = Decimal(str(rec["estimated_monthly_savings"]))
-        annual = Decimal(str(rec["estimated_annual_savings"]))
-        if (not monthly.is_finite() or monthly < 0 or annual != 12 * monthly
-                or (rec["issue"] in ("spending_spike", "high_cpu") and monthly)):
-            raise ValueError("Invalid savings")
         if not all(0 <= rec[k] <= 100 for k in ("performance_safety", "business_safety")):
             raise ValueError("Invalid safety score")
         environment = row.get("environment") if row else None

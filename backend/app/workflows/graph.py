@@ -10,7 +10,9 @@ Use Review 1 record fields and types, including recommendation_id, risk_level,
 priority_score, evidence and Decimal monthly and annual savings. No side effects.
 The graph owns timestamps, errors, status, merging and administrator safeguards.
 """
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from time import perf_counter
 
 from langgraph.graph import END, START, StateGraph
@@ -18,10 +20,10 @@ from langgraph.graph import END, START, StateGraph
 from ..agents.coordinator_agent import coordinator_agent
 from ..agents.monitoring_agent import monitoring_agent
 from ..billing.billing_service import analyze_billing
-from ..billing.cost_analysis import group_costs
+from ..billing.cost_analysis import calculate_service_costs, group_costs
 from ..forecasting.prediction import forecast_expenses
 from ..optimization.recommendations import recommend
-from .state import Agent, AnalysisState
+from .state import Agent, AnalysisState, encode_value
 
 
 def billing_adapter(state):
@@ -45,7 +47,46 @@ def optimization_adapter(state):
     return {"optimization_results": recommend(rows, costs["anomalies"], costs["base"])}
 
 
-def _count(key, result):
+def _validate_billing(state, result):
+    summary = result["summary"]
+    expected = group_costs(state["billing_records"], lambda r: r["day"])
+    if not expected or result["history"] != [
+        {"day": day, "cost_usd": total} for day, total in expected.items()
+    ]:
+        raise ValueError("Billing history does not reconcile")
+    end = max(expected)
+    if len(state["billing_records"]) != len(state["resources"]) * len(expected):
+        raise ValueError("Incomplete daily billing coverage for the simulation")
+    recent = [r for r in state["billing_records"] if r["day"] > end - timedelta(days=30)]
+    base = group_costs(recent, lambda r: r["resource_id"], "base_usd")
+    if (summary["as_of"] != end or result["base"] != base
+            or "change_pct" not in summary
+            or result["costs"] != group_costs(recent, lambda r: r["resource_id"])
+            or summary["service_costs"] != calculate_service_costs(recent, state["resources"])
+            or summary["last_30_days_cost"] != sum(r["cost_usd"] for r in recent)):
+        raise ValueError("Billing totals do not reconcile")
+    # A partial preceding month must not be presented as a full comparison.
+    if len(expected) < 60:
+        result["summary"] = {**summary, "change_pct": None, "previous_30_days_cost": None}
+
+
+def _validate_forecast(state, result):
+    end = max(r["day"] for r in state["billing_records"])
+    predictions = result["predictions"]
+    if len(predictions) != 30 or result["as_of"] != end:
+        raise ValueError("Expected a 30-day forecast at the billing horizon")
+    total = Decimal(0)
+    for i, row in enumerate(predictions, 1):
+        if row["day"] != end + timedelta(days=i) or row["cost_usd"] < 0:
+            raise ValueError("Invalid forecast date or amount")
+        total += Decimal(str(row["cost_usd"]))
+        if i in (7, 30) and total != Decimal(str(result[f"next_{i}_days_usd"])):
+            raise ValueError("Forecast totals do not reconcile")
+
+
+def _count(state, key, result):
+    # Reject invalid adapter data here so unaffected branches can still be reported.
+    json.dumps(result, default=encode_value, allow_nan=False)
     if key == "optimization_results":
         if not isinstance(result, list):
             raise TypeError("Expected a recommendation list")
@@ -58,11 +99,9 @@ def _count(key, result):
     if any(result.get(k) is None for k in required) or not isinstance(result.get(collection), list):
         raise ValueError(f"Incomplete {key}")
     if key == "billing_results":
-        fields = {"last_30_days_cost", "as_of", "change_pct", "service_costs"}
-        if not result["history"] or not fields.issubset(result["summary"]):
-            raise ValueError("Incomplete billing summary")
-    if key == "forecasting_results" and len(result["predictions"]) != 30:
-        raise ValueError("Expected a 30-day forecast")
+        _validate_billing(state, result)
+    if key == "forecasting_results":
+        _validate_forecast(state, result)
     return len(result[collection])
 
 
@@ -75,12 +114,15 @@ def _tracked(name, agent, key=None):
         try:
             if key == "optimization_results" and state["errors"]:
                 status, error = "skipped", "Required upstream analysis failed"
+            elif (key == "optimization_results" and state["metrics"]
+                  and max(r["day"] for r in state["metrics"]) != state["billing_results"]["summary"]["as_of"]):
+                status, error = "skipped", "Metric and billing dates differ"
             else:
                 result = agent(state)
                 if key:
                     if not isinstance(result, dict) or set(result) != {key}:
                         raise ValueError(f"Expected only {key}")
-                    count = _count(key, result[key])
+                    count = _count(state, key, result[key])
                 else:
                     count = len(result["prioritized_recommendations"])
                     status = result["execution_status"]

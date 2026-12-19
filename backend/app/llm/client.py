@@ -46,7 +46,7 @@ def explain(choices):
                 "explanation_source": "configured_llm", "fallback_reason": None}
     except httpx.TimeoutException:
         return fallback(choices, "timeout")
-    except httpx.HTTPError:
+    except (httpx.HTTPError, OSError):
         return fallback(choices, "provider_unavailable")
-    except (KeyError, IndexError, TypeError, ValueError, httpx.InvalidURL, OverflowError):
+    except (KeyError, IndexError, TypeError, ValueError, httpx.InvalidURL, OverflowError, RecursionError):
         return fallback(choices, "invalid_response")

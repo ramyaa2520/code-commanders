@@ -1,6 +1,7 @@
 """In-process services use date and Decimal. Serialize only at the report boundary."""
 import operator
 from collections.abc import Callable
+from datetime import date
 from decimal import Decimal
 from typing import Annotated, TypedDict
 
@@ -38,3 +39,12 @@ class AnalysisState(TypedDict, total=False):
 
 
 Agent = Callable[[AnalysisState], AnalysisState]
+
+
+def encode_value(value):
+    """Use the same conversion for agent validation and the final JSON report."""
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    raise TypeError(f"Unsupported report type {type(value).__name__}")
