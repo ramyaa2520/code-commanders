@@ -1,0 +1,14 @@
+resource_id,issue
+ec2-001,idle
+ec2-002,idle
+ec2-003,idle
+ec2-004,idle
+ec2-005,idle
+ec2-006,oversized
+ec2-007,oversized
+ec2-008,oversized
+ec2-009,oversized
+ec2-010,high_cpu
+ebs-031,unused_storage
+ebs-032,unused_storage
+ebs-033,unused_storage

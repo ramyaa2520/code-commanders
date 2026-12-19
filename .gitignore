@@ -4,3 +4,10 @@ dist/
 venv/
 __pycache__/
 *.pyc
+
+.venv/
+.local/
+*.log
+.sf/
+.env.*
+!.env.example
